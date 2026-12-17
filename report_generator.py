@@ -5,8 +5,14 @@
 """
 import os
 import sys
+import re
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from html import escape
+
+SHANGHAI_TZ = timezone(timedelta(hours=8), "UTC+08:00")
+# 这是保守的过期提示，不用自然日推算下一个交易日。
+HISTORICAL_AFTER_DAYS = 14
 
 try:
     import plotly.graph_objects as go
@@ -56,7 +62,20 @@ def generate_report():
     latest = df_pred.iloc[-1]
     prob = latest["预测上涨概率"]
     direction = latest["预测方向"]
-    update_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = datetime.now(SHANGHAI_TZ)
+    generated_at = now.strftime("%Y-%m-%d %H:%M:%S")
+    stock_latest = df_stock["time"].max()
+    stock_date = None if pd.isna(stock_latest) else stock_latest.date()
+    data_as_of = stock_date.isoformat() if stock_date else "未知"
+
+    # 预测行的日期是模型所用的收盘日期，不是目标交易日。
+    date_match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\s*->\s*次日", str(latest.get("日期", "")).strip())
+    prediction_date = None
+    if date_match:
+        try:
+            prediction_date = datetime.strptime(date_match.group(1), "%Y-%m-%d").date()
+        except ValueError:
+            pass
 
     # ===== 生成图表 =====
 
@@ -170,6 +189,21 @@ def generate_report():
         signal_color = "#95a5a6"
         signal_text = str(direction)
 
+    # 状态和方向分开；未核验的预测不会以当前信号样式展示。
+    historical_after = ""
+    if prediction_date and stock_date and prediction_date < stock_date:
+        signal_status = "历史预测"
+    elif not prediction_date or prediction_date != stock_date or prediction_date > now.date():
+        signal_status = "预测日期未核验"
+    else:
+        historical_date = prediction_date + timedelta(days=HISTORICAL_AFTER_DAYS)
+        historical_after = historical_date.isoformat()
+        signal_status = "历史预测" if now.date() >= historical_date else "下一交易日预测"
+
+    if signal_status != "下一交易日预测":
+        signal_color = "#5d6570"
+    signal_basis = "（基于 {} 收盘）".format(prediction_date.isoformat()) if prediction_date else ""
+
     # ===== 组装完整HTML =====
     imp_box = ""
     if importance_html:
@@ -268,9 +302,23 @@ def generate_report():
 <body>
     <div class="container">
         <h1>上证择时 XGBoost 信号日报</h1>
-        <p class="subtitle">数据更新时间：{update_time}</p>
+        <p class="subtitle">数据截至：{data_as_of}<br>页面生成时间：{generated_at}（北京时间）</p>
 
-        <div class="signal-badge">{signal_text} (概率: {prob:.2%})</div>
+        <div class="signal-badge" id="signal-summary" data-historical-after="{historical_after}">
+            <span id="signal-status">{signal_status}</span>{signal_basis}：{signal_text} (概率: {prob:.2%})
+        </div>
+        <script>
+            // 静态页面不重新部署时，预测也会随时间标为历史。
+            (() => {{
+                const summary = document.getElementById("signal-summary");
+                const cutoff = summary.dataset.historicalAfter;
+                const today = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+                if (cutoff && today >= cutoff) {{
+                    document.getElementById("signal-status").textContent = "历史预测";
+                    summary.style.backgroundColor = "#5d6570";
+                }}
+            }})();
+        </script>
 
         <div class="chart-box">{kline_html}</div>
         <div class="chart-box">{prob_html}</div>
@@ -301,8 +349,12 @@ def generate_report():
 </body>
 </html>""".format(
         signal_color=signal_color,
-        signal_text=signal_text,
-        update_time=update_time,
+        signal_text=escape(signal_text),
+        signal_status=signal_status,
+        signal_basis=signal_basis,
+        historical_after=historical_after,
+        data_as_of=data_as_of,
+        generated_at=generated_at,
         prob=float(prob),
         kline_html=kline_html,
         prob_html=prob_html,
